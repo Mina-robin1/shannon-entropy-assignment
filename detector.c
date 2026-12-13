@@ -10,7 +10,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define SAMPLE_SIZE (1024 * 1024)   /* 1 MiB */
+#define SAMPLE_SIZE (1024 * 1024)  
 
 double shannon_entropy(const uint8_t *buf, size_t len)
 {
@@ -24,7 +24,7 @@ double shannon_entropy(const uint8_t *buf, size_t len)
     double h = 0.0;
     for (int b = 0; b < 256; b++) {
         if (count[b] == 0)
-            continue;               /* log2(0) is undefined */
+            continue;              
         double p = (double)count[b] / (double)len;
         h -= p * log2(p);
     }
@@ -36,12 +36,10 @@ int looks_encrypted(const char *path, double threshold)
     if (path == NULL)
         return -1;
 
-    /* O_NOFOLLOW rejects symlinks; O_NONBLOCK stops a FIFO from hanging us */
     int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0)
         return -1;
 
-    /* check the opened file itself, so it cannot be swapped in between */
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
         close(fd);
@@ -54,7 +52,6 @@ int looks_encrypted(const char *path, double threshold)
         return -1;
     }
 
-    /* read() may return fewer bytes than asked, so loop */
     size_t len = 0;
     while (len < SAMPLE_SIZE) {
         ssize_t n = read(fd, buf + len, SAMPLE_SIZE - len);
@@ -95,7 +92,6 @@ size_t scan_dir(const char *dir, double threshold,
             break;
         snprintf(path, size, "%s/%s", dir, entry->d_name);
 
-        /* ".", "..", subdirectories and symlinks all return -1 */
         if (looks_encrypted(path, threshold) == 1)
             flagged[found++] = path;
         else
@@ -104,4 +100,44 @@ size_t scan_dir(const char *dir, double threshold,
 
     closedir(d);
     return found;
+}
+
+#define LOW_ENTROPY   6.0
+#define HIGH_ENTROPY  7.5
+#define MAX_WATCHED   1024
+
+int detect_burst(const char *dir, unsigned window_sec, size_t min_files)
+{
+    DIR *d = opendir(dir);
+    if (d == NULL)
+        return -1;
+
+    char *low[MAX_WATCHED];
+    size_t n = 0;
+    struct dirent *entry;
+    while (n < MAX_WATCHED && (entry = readdir(d)) != NULL) {
+        char path[4096];
+        int len = snprintf(path, sizeof path, "%s/%s", dir, entry->d_name);
+        if (len < 0 || (size_t)len >= sizeof path)
+            continue;
+        if (looks_encrypted(path, LOW_ENTROPY) == 0 &&
+            (low[n] = strdup(path)) != NULL)
+            n++;
+    }
+    closedir(d);
+
+    sleep(window_sec);
+
+    size_t jumped = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (looks_encrypted(low[i], HIGH_ENTROPY) == 1)
+            jumped++;
+        free(low[i]);
+    }
+
+    int alert = min_files > 0 && jumped >= min_files;
+    if (alert)
+        printf("ALERT: %zu files in %s became high entropy within %u s\n",
+               jumped, dir, window_sec);
+    return alert;
 }
